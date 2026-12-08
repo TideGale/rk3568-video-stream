@@ -32,6 +32,7 @@
 #include "voice.h"
 #include "tts.h"
 #include "httpclient.h"
+#include "ctrl.h"
 #include <time.h>                       // clock_gettime，算一秒窗口的帧率
 #define BUFFER_COUNT    4				// 4 块够周转，2 块容易等，再多浪费内存
 
@@ -411,7 +412,7 @@ int main(int argc, char **argv)
 	if (preview_init("/dev/fb0") < 0)               // 屏幕打不开就别往下走
 		return 1;
 
-	pthread_t tid_net, tid_prev, tid_audio, tid_voice;
+	pthread_t tid_net, tid_prev, tid_audio, tid_voice, tid_ctrl;
 	int voice_ok = 0;
 
 	if (pthread_create(&tid_net, NULL, net_consumer, NULL) != 0)
@@ -460,6 +461,19 @@ int main(int argc, char **argv)
 
 	// 放音通路每次开机重置，这里设一次，念回答才有声音
 	tts_init();
+
+	// 硬件控制旁路：通过 epoll 监听自写驱动 /dev/cam_ctrl，未加载驱动时自动降级
+	int ctrl_ok = 0;
+	if (ctrl_init(CTRL_DEV_PATH) == 0)
+	{
+		if (pthread_create(&tid_ctrl, NULL, ctrl_thread, (void *)&g_stop) == 0)
+			ctrl_ok = 1;
+		else
+		{
+			perror("[CTRL] 控制线程创建失败，视频不受影响");
+			ctrl_deinit();
+		}
+	}
 	// ---------- [6] 循环取帧 ----------
 
 
@@ -557,6 +571,12 @@ int main(int argc, char **argv)
 	{
 		pthread_join(tid_voice, NULL);
 		voice_deinit();
+	}
+
+	if (ctrl_ok)
+	{
+		pthread_join(tid_ctrl, NULL);
+		ctrl_deinit();
 	}
 
 	net_stop();

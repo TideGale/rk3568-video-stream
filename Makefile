@@ -24,7 +24,7 @@ ALSA_PREFIX ?= $(HOME)/mylib/arm-alsa
 AI_PREFIX   ?= $(HOME)/mylib/arm-ai
 
 CFLAGS  := -Wall -O2 -pthread -std=gnu99 -MMD -MP -D_GNU_SOURCE \
-           -Isrc -Iinclude -Ithird_party \
+           -Isrc -Iinclude -Idriver -Ithird_party \
            -I$(ALSA_PREFIX)/include -I$(AI_PREFIX)/include
 
 # 链接顺序不能随便改：curl 依赖 ssl 和 crypto，必须写在前面
@@ -34,7 +34,7 @@ AI_LIBS   := -L$(AI_PREFIX)/lib -lcurl -lssl -lcrypto
 BASE_LIBS := -lm -lpthread -ldl
 
 # 只做视频（不依赖音频和云端）的源文件
-VIDEO_SRC := src/capture.c src/network.c src/preview.c src/ringbuf.c
+VIDEO_SRC := src/capture.c src/network.c src/preview.c src/ringbuf.c src/ctrl.c
 VIDEO_OBJ := $(VIDEO_SRC:.c=.o)
 
 # 音频模块，单独成组，方便只看视频时排除

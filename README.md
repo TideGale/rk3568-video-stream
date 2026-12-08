@@ -5,7 +5,7 @@
 
 # RK3568 视频采集与推流终端
 
-在 RK3568 开发板上打通一条从 USB 摄像头到浏览器的实时视频链路：采集、解耦、本地预览、HTTP 推流、抓拍、状态查询，全部自己写，没用现成的流媒体框架。后面 v2.0 到 v2.1 又接了 ALSA（Linux 音频架构）常开录音、云端 ASR（语音识别）、看图回答和 TTS（语音合成）播报。
+在 RK3568 开发板上打通一条从 USB 摄像头到浏览器的实时视频链路：采集、解耦、本地预览、HTTP 推流、抓拍、状态查询，全部自己写，没用现成的流媒体框架。后面 v2.0 到 v2.1 接了 ALSA（Linux 音频架构）常开录音、云端 ASR（语音识别）、看图回答和 TTS（语音合成）播报；v3.0 自己写了板载外设字符驱动 `cam_ctrl.ko`，并用 `epoll`（高并发事件通知机制）接入主程序实现按键拍照、状态快照和 LED/蜂鸣器联动。
 
 ## 为什么做这个项目
 
@@ -28,8 +28,10 @@
 | F9 | 语音触发动作 | 说「拍一张」就抓帧存文件 | 完成 |
 | F10 | 看图回答 | 说「桌上有什么」，抓帧送多模态模型回答 | 完成 |
 | F11 | 语音播报 | 把回答念出来 | 完成 |
+| F12 | 板载外设驱动 | 自写 `cam_ctrl.ko` 平台驱动（下降沿中断 + 25ms 消抖 + 环形队列 + `.poll` + `ioctl`） | 完成 |
+| F13 | epoll 硬件联动 | `ctrl_thread` 用 `epoll` 监听 `/dev/cam_ctrl`，`S702` 拍照落盘、`S703` 输出统计与状态，未加载驱动自动降级 | 完成 |
 
-F7 到 F10 是 v2.0 加的语音链路，F11 是 v2.1 补上的 TTS 语音播报，让设备能听见、能听懂、能开口回答。四核 A55 跑不动本地大模型，所以端侧只留数据通路，重计算全放云端。
+F7 到 F10 是 v2.0 加的语音链路，F11 是 v2.1 补上的 TTS 语音播报，让设备能听见、能听懂、能开口回答。四核 A55 跑不动本地大模型，所以端侧只留数据通路，重计算全放云端。F12 到 F13 是 v3.0 补齐的 Linux 内核驱动与 `epoll` 事件驱动控制闭环。
 
 开发步骤：
 
@@ -50,6 +52,9 @@ F7 到 F10 是 v2.0 加的语音链路，F11 是 v2.1 补上的 TTS 语音播报
 | 13 | 交叉编译 openssl/curl，云端接入 | 完成 |
 | 14 | 语音线程：ASR → 意图 → 抓帧 → 回答 | 完成 |
 | 15 | TTS 语音播报 | 完成 |
+| 16 | 对齐 Rockchip BSP 内核源码与 `this_module` 段（0x3c0），打通模块编译 | 完成 |
+| 17 | 编写 `cam_ctrl.ko` 平台驱动与独立 `test_epoll` 上板验证 | 完成 |
+| 18 | 新增 `ctrl` 模块通过 `epoll` 接入主程序满载联调 | 完成 |
 
 ## 硬件与软件
 
@@ -90,6 +95,7 @@ rk3568-video-stream/
 ├── src/
 │   ├── probe.c          V4L2 设备能力探测：驱动名、支持格式、分辨率
 │   ├── capture.c        主程序：采集线程、设备重连、两条队列的分发
+│   ├── ctrl.c           硬件控制旁路：epoll 监听 /dev/cam_ctrl 联动拍照与外设（v3.0）
 │   ├── ringbuf.c        环形缓冲：定长槽位、满丢最旧、丢帧计数
 │   ├── network.c        HTTP 服务：MJPEG 推流、/status、/capture
 │   ├── preview.c        framebuffer 预览：软件解码、缩放、写屏
@@ -101,6 +107,11 @@ rk3568-video-stream/
 │   ├── aitest.c         云端接口的验证工具，四个子命令（v2.0）
 │   └── audiorec.c       独立录音小工具，用来造测试 wav（v2.0）
 ├── include/             上面各模块的头文件
+├── driver/
+│   ├── cam_ctrl.c       RK3568 板载按键/LED/蜂鸣器 platform_driver 驱动（v3.0）
+│   ├── cam_ctrl_uapi.h  内核态与用户态共用结构体及 ioctl 命令定义（v3.0）
+│   ├── test_epoll.c     独立用户态 epoll 唤醒延迟与消抖统计验证程序（v3.0）
+│   └── Makefile         交叉编译 cam_ctrl.ko 与 test_epoll（v3.0）
 ├── third_party/
 │   ├── stb_image.h      JPEG 解码（v2.31，单头文件）
 │   └── cJSON.c/.h       JSON 解析（1.7.19，单文件）
@@ -302,6 +313,39 @@ $ wget -qO- http://172.70.1.33:8080/capture
 ![看图问答](docs/img/voice-qa.png)
 *说「桌上有什么」，链路走完 ASR → 抓帧 → 多模态回答*
 
+### 字符驱动与 epoll 联动（v3.0）
+
+零飞线开发 RK3568 开发板板载外设的 `platform_driver`（平台驱动）`cam_ctrl.ko`，挂接按键 `S702`（`gpio-40`）、`S703`（`gpio-42`）、四颗 LED（`gpio-120/121/123/124`）和蜂鸣器（`gpio-111`）。加载前需先解绑占着按键的原厂 `gpio-keys-polled` 轮询驱动：
+
+```bash
+echo gpio_keys_polled > /sys/bus/platform/drivers/gpio-keys-polled/unbind
+insmod /tmp/cam_ctrl.ko
+```
+
+编译链路踩中一个高含金量内核排障案例：用主线 4.19.232 源码编出的模块虽然 `vermagic` 一致，但是 `insmod` 在 `trace_module_notify+0xd0` 触发内核 Oops（内核异常报错）。用 `readelf -SW` 对比板子原装 `goodix.ko` 发现 `.gnu.linkonce.this_module` 段大小为 `0x3c0`（960 字节），主线源码只有 `0x340`，差 128 字节结构体布局偏移。切到 Rockchip BSP（板级支持包）`develop-4.19` 并套用板子 `/info/config-4.19` 重编后精确对齐为 `0x3c0`，`insmod`/`rmmod` 一次通过。
+
+| 实测项 | 结果 | 说明 |
+|---|---|---|
+| 独立 `test_epoll` 唤醒延迟 | 244 到 663 us | 内核 `ktime_get_ns()` 到用户态 `CLOCK_MONOTONIC` |
+| 主程序满载联调唤醒延迟 | 132 到 251 us | 15.1 fps 采集推流与预览同时运行，0 丢帧，RSS 7784 KB |
+| 25ms `delayed_work` 消抖统计 | `irq=67 valid=13 bounce=12 drop=0` | 过滤 12 次机械抖动，16 槽自旋锁环形队列 0 丢弃 |
+| 按键联动与旁路降级 | `S702` 拍照落盘 18 KB，`S703` 输出状态 | 未加载 `cam_ctrl.ko` 时主程序自动降级，不影响推流与语音 |
+
+![this_module 段大小差异](docs/images/v3_driver/01_this_module_size_diff_3c0_vs_340.jpg)
+*`readelf -SW` 对比定位：原装 `goodix.ko` 的 `this_module` 为 `0x3c0`，主线 4.19 源码编出为 `0x340`*
+
+![对齐后的 0x3c0](docs/images/v3_driver/02_hello_ko_this_module_aligned_3c0.jpg)
+*切回 Rockchip BSP `develop-4.19` 套用板子配置重编后，精确对齐 `0x3c0`*
+
+![hello.ko 加载与卸载](docs/images/v3_driver/03_hello_ko_insmod_rmmod_ok.jpg)
+*`insmod`、`lsmod`、`rmmod` 与 `dmesg` 全程干净通过*
+
+![独立 epoll 实测](docs/images/v3_driver/04_cam_ctrl_epoll_test.jpg)
+*解绑原厂按键驱动后加载 `cam_ctrl.ko` 并运行 `test_epoll`，验证微秒级唤醒、消抖与外设反馈*
+
+![主程序满载联调](docs/images/v3_driver/05_capture_v3_ctrl_integration.jpg)
+*v3.0 主程序满载 15.1 fps 0 丢帧状态下，`S702` 触发拍照落盘、`S703` 输出驱动统计与实时状态 JSON*
+
 ## 已知限制
 
 帧率被摄像头固件锁在 15fps：用户态改不了，见上面排查表。
@@ -331,6 +375,7 @@ $ wget -qO- http://172.70.1.33:8080/capture
 | 录音全是静音 | 峰值只有几十，程序不报错 | 开机后 `Capture MIC Path` 复位成 `MIC OFF` |
 | 安静时不停触发 | 云端被「嗯」刷屏 | 人声门限 300 太低，底噪毛刺就会过线 |
 | 交叉编译 SSL 失败 | `unsupported ARM architecture` | openssl 用 `--cross-compile-prefix`，不是 `--host` |
+| 主线源码编驱动 Oops | `vermagic` 一致但 `insmod` 崩溃 | `this_module` 段 `0x340` 与板子 `0x3c0` 差 128 字节，切 Rockchip BSP 源码重编对齐 |
 
 ## 许可
 
